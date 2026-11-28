@@ -1,0 +1,39 @@
+Subject: [PATCH] net: airoha: enable DRAM hash1 lookup and tune UDP bind age
+
+airoha_ppe_hw_init() sets PPE_DRAM_HASH1_MODE to 3 alongside
+PPE_SRAM_HASH1_EN, but omits PPE_DRAM_HASH1_EN_MASK (BIT(24)), leaving
+secondary DRAM hash probing disabled and forcing colliding DRAM flows to
+miss with r0d UN_HIT on CPU. Enable PPE_DRAM_HASH1_EN_MASK and align
+REG_PPE_BND_AGE0 (NON_L4 and UDP bind aging) to stock hw_nat.ko's 15s so
+short-lived UDP entries free FOE hash slots faster under high churn.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -181,8 +181,8 @@
+ 		airoha_fe_rmw(eth, REG_PPE_BND_AGE0(i),
+ 			      PPE_BIND_AGE0_DELTA_NON_L4 |
+ 			      PPE_BIND_AGE0_DELTA_UDP,
+-			      FIELD_PREP(PPE_BIND_AGE0_DELTA_NON_L4, 60) |
+-			      FIELD_PREP(PPE_BIND_AGE0_DELTA_UDP, 60));
++			      FIELD_PREP(PPE_BIND_AGE0_DELTA_NON_L4, 15) |
++			      FIELD_PREP(PPE_BIND_AGE0_DELTA_UDP, 15));
+ 		airoha_fe_rmw(eth, REG_PPE_BND_AGE1(i),
+ 			      PPE_BIND_AGE1_DELTA_TCP_FIN |
+ 			      PPE_BIND_AGE1_DELTA_TCP,
+@@ -193,6 +193,7 @@
+ 			      PPE_SRAM_TABLE_EN_MASK |
+ 			      PPE_SRAM_HASH1_EN_MASK |
+ 			      PPE_DRAM_TABLE_EN_MASK |
++			      PPE_DRAM_HASH1_EN_MASK |
+ 			      PPE_SRAM_HASH0_MODE_MASK |
+ 			      PPE_SRAM_HASH1_MODE_MASK |
+ 			      PPE_DRAM_HASH0_MODE_MASK |
+@@ -201,6 +202,7 @@
+ 			      FIELD_PREP(PPE_SRAM_HASH1_EN_MASK, 1) |
+ 			      FIELD_PREP(PPE_SRAM_HASH1_MODE_MASK, 1) |
+ 			      FIELD_PREP(PPE_DRAM_TABLE_EN_MASK, 1) |
++			      FIELD_PREP(PPE_DRAM_HASH1_EN_MASK, 1) |
+ 			      FIELD_PREP(PPE_DRAM_HASH1_MODE_MASK, 3));
+ 
+ 		airoha_fe_rmw(eth, REG_PPE_TB_CFG(i),
