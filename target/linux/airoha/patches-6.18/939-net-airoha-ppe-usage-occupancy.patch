@@ -39,15 +39,15 @@ Signed-off-by: zhoufl <zhoufl@localhost>
  struct airoha_flow_data {
  	struct ethhdr eth;
  
-@@ -911,6 +917,8 @@
- 						  u32 hash);
- void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
- 				    struct airoha_foe_stats64 *stats);
+@@ -863,6 +869,8 @@
+ int airoha_ppe_init(struct airoha_eth *eth);
+ void airoha_ppe_deinit(struct airoha_eth *eth);
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
 +void airoha_ppe_foe_count_usage(struct airoha_ppe *ppe,
 +				 struct airoha_ppe_usage *usage);
- 
- struct airoha_flow_table_entry;
- struct seq_file;
+ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
+ struct airoha_foe_entry *airoha_ppe_foe_get_entry(struct airoha_ppe *ppe,
+ 						  u32 hash);
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
 @@ -871,6 +871,63 @@
@@ -116,11 +116,10 @@ Signed-off-by: zhoufl <zhoufl@localhost>
  {
 --- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
-@@ -658,6 +658,68 @@
- 		      airoha_ppe_debugfs_npu_fw_write);
+@@ -222,6 +222,67 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_config);
  
- 
-+
 +/* Recounting costs a few milliseconds because the FOE table is uncached DMA
 + * memory. LuCI polls the overview page every few seconds and the occupancy
 + * moves on a scale of minutes, so keep the answer for a while instead of
@@ -182,15 +181,15 @@ Signed-off-by: zhoufl <zhoufl@localhost>
 +	.release	= single_release,
 +};
 +
- int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ static int airoha_ppe_debugfs_bind_rate_show(struct seq_file *m, void *private)
  {
- 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
-@@ -669,6 +731,8 @@
- 			    &airoha_ppe_debugfs_foe_all_fops);
- 	debugfs_create_file("bind", 0444, ppe->debugfs_dir, ppe,
- 			    &airoha_ppe_debugfs_foe_bind_fops);
+ 	struct airoha_ppe *ppe = m->private;
+@@ -295,6 +356,8 @@
+ 			    &airoha_ppe_debugfs_config_fops);
+ 	debugfs_create_file("bind_rate", 0644, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_bind_rate_fops);
 +	debugfs_create_file("usage", 0644, ppe->debugfs_dir, ppe,
 +			    &airoha_ppe_debugfs_usage_fops);
- 	debugfs_create_file("diag", 0644, ppe->debugfs_dir, ppe,
- 			    &airoha_ppe_debugfs_diag_fops);
- 	debugfs_create_file("trace", 0644, ppe->debugfs_dir, ppe,
+ 	debugfs_create_file("entries", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", 0444, ppe->debugfs_dir, ppe,
