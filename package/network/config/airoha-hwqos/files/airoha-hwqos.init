@@ -8,8 +8,7 @@ LOCK=/var/run/airoha-hwqos.lock
 start_service() {
 	flock -x "$LOCK" -c '/usr/libexec/airoha-hwqos.uc start' || true
 
-	# The active PON T-CONT is only visible once traffic flows, which is not
-	# the case at boot. Re-detect a bit later and re-apply if it moved.
+	# Retry once PON provisioning and WAN setup have settled.
 	( sleep 30; flock -x "$LOCK" -c '/usr/libexec/airoha-hwqos.uc rescan' ) >/dev/null 2>&1 &
 }
 

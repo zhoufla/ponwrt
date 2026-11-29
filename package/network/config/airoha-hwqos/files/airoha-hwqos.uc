@@ -7,12 +7,10 @@ import { cursor } from 'uci';
 const STATE = '/var/run/airoha-hwqos.json';
 const NFT_FILE = '/tmp/etc/airoha-hwqos.nft';
 const DSCP_QID_PATH = '/sys/kernel/debug/ppe/dscp_qid';
-const PON_DATAPATH = '/sys/kernel/debug/airoha-xpon-pon0/datapath';
-const MANAGED_DEVS = [ 'pon0', 'eth0' ];
-const DEFAULT_QDISCS = [ 'noqueue', 'mq', 'pfifo_fast', 'fq_codel' ];
-const ETS_MIN_QUANTUM = 256;		/* net/sched/sch_ets.c clamp lower bound */
-const ETS_MAX_QUANTUM = 1048576;	/* 1 << 20, upper bound */
-
+const PON_SCHED = '/sys/class/net/pon0/hwqos_sched';
+/* Preserve all conntrack-mark bits outside this reserved field. */
+const FLOW_MASK = 0x7f000000;
+const FLOW_VALID = 0x40000000;
 const CLASS_MAP = {
 	cs0: 0,  cs1: 8,  cs2: 16, cs3: 24,
 	cs4: 32, cs5: 40, cs6: 48, cs7: 56,
@@ -47,10 +45,6 @@ function command(args) {
 		return { ok: false, output: 'command-unavailable' };
 	let output = trim(pipe.read('all') || '');
 	return { ok: pipe.close() == 0, output };
-}
-
-function log_msg(msg) {
-	command([ 'logger', '-t', 'airoha-hwqos', msg ]);
 }
 
 function is_enabled(value) {
@@ -109,72 +103,28 @@ function build_qid_table(uci) {
 	return { table, overrides };
 }
 
-function detect_pon_channel() {
-	let txt = fs.readfile(PON_DATAPATH);
-	if (!txt)
-		return { channel: 1, detected: false, high_channel: null };
-
-	let best_ch = 1;
-	let best_pkts = 0;
-	let found = false;
-	let high_ch = null;
-
-	for (let line in split(txt, '\n')) {
-		let m = match(line, /^channel_([0-9]+)_tx_packets:\s*([0-9]+)/);
-		if (!m)
+/* Only an old running plugin can leave a recorded qdisc behind. */
+function cleanup_legacy_qdiscs(previous, errors) {
+	let remaining = {};
+	for (let dev in [ 'pon0', 'eth0' ]) {
+		if (!previous[dev] || !fs.access('/sys/class/net/' + dev))
 			continue;
-		let ch = int(m[1]);
-		let pkts = int(m[2]);
-		if (pkts > best_pkts || (!found && pkts > 0)) {
-			best_ch = ch;
-			best_pkts = pkts;
-			found = true;
+		let res = command([ 'tc', 'qdisc', 'show', 'dev', dev ]);
+		if (res.ok && !match(res.output, /(^|\n)qdisc htb 1: root( |\n|$)/))
+			continue;
+		if (res.ok)
+			res = command([ 'tc', 'qdisc', 'del', 'dev', dev, 'root', 'handle', '1:' ]);
+		if (!res.ok) {
+			errors[dev] = 'legacy-qdisc-cleanup-failed';
+			remaining[dev] = previous[dev];
 		}
 	}
-
-	if (found && best_ch > 3) {
-		high_ch = best_ch;
-		best_ch = best_ch % 4;
-	}
-
-	return { channel: best_ch, detected: found, high_channel: high_ch };
-}
-
-function root_qdisc(dev) {
-	let res = command([ 'tc', 'qdisc', 'show', 'dev', dev ]);
-	if (!res.ok)
-		return null;
-	for (let line in split(res.output, '\n')) {
-		let fields = split(trim(line), /\s+/);
-		if (fields[0] != 'qdisc')
-			continue;
-		if (index(fields, 'root') >= 0)
-			return { kind: fields[1], handle: fields[2] };
-	}
-	return null;
-}
-
-function remove_port_qdisc(dev, owned_record) {
-	if (!fs.access('/sys/class/net/' + dev))
-		return null;
-	let root = root_qdisc(dev);
-	if (!root)
-		return null;
-	if (root.kind == 'htb' && root.handle == '1:') {
-		if (owned_record == null)
-			return 'ownership-conflict';
-		let res = command([ 'tc', 'qdisc', 'del', 'dev', dev, 'root', 'handle', '1:' ]);
-		return res.ok ? null : 'remove-failed';
-	}
-	return null;
+	return remaining;
 }
 
 function apply_dscp_map(qid_table) {
 	if (!fs.access(DSCP_QID_PATH))
 		return { applied: false, reason: 'dscp-qid-unavailable' };
-
-	if (fs.writefile(DSCP_QID_PATH, 'reset\n') == null)
-		return { applied: false, reason: 'dscp-qid-write-failed' };
 
 	/* Push the whole 64 entry table so the kernel state and the nft map
 	 * can never disagree.
@@ -187,206 +137,6 @@ function apply_dscp_map(qid_table) {
 		return { applied: false, reason: 'dscp-qid-write-failed' };
 
 	return { applied: true };
-}
-
-function build_ets_args(dev, minor_hex, sched_mode, nstrict, wrr_weights) {
-	let mode = lc(trim('' + (sched_mode || 'hybrid')));
-	let strict_n = 4;
-
-	if (mode == 'strict') {
-		strict_n = 8;
-	} else if (mode == 'wrr') {
-		strict_n = 0;
-	} else {
-		strict_n = parse_int(nstrict, 4, 0, 8);
-		if (strict_n == null)
-			strict_n = 4;
-		if (strict_n == 7)
-			strict_n = 6;
-	}
-
-	let wrr_n = 8 - strict_n;
-	let priomap = [];
-	for (let i = 0; i < wrr_n; i++)
-		push(priomap, '' + (strict_n + i));
-	for (let i = strict_n - 1; i >= 0; i--)
-		push(priomap, '' + i);
-
-	let args = [ 'tc', 'qdisc', 'replace', 'dev', dev, 'parent', '1:' + minor_hex,
-		     'handle', '10:', 'ets', 'bands', '8' ];
-
-	if (strict_n > 0) {
-		push(args, 'strict');
-		push(args, '' + strict_n);
-	}
-
-	if (wrr_n > 0) {
-		let raw = split(trim(replace('' + (wrr_weights || ''), ',', ' ')), /\s+/);
-		let weights = [], minw = 0, maxw = 0;
-
-		for (let i = 0; i < wrr_n; i++) {
-			let w = parse_int(raw[i], (i + 1) * 10, 1, 65535);
-			push(weights, w ?? ((i + 1) * 10));
-		}
-
-		/* sch_ets clamps every quantum into [ETS_MIN_QUANTUM, 1 << 20],
-		 * so passing bare percentages (e.g. 10 20 30 40) collapses to an
-		 * equal split at 256. Scale the whole ratio up instead: the kernel
-		 * normalises quanta into 0..100 weights for the QDMA registers.
-		 */
-		for (let i = 0; i < length(weights); i++) {
-			if (i == 0 || weights[i] < minw) minw = weights[i];
-			if (weights[i] > maxw) maxw = weights[i];
-		}
-
-		let scale = 1;
-		if (minw < ETS_MIN_QUANTUM) {
-			scale = int((ETS_MIN_QUANTUM + minw - 1) / minw);
-			while (maxw * scale > ETS_MAX_QUANTUM)
-				scale--;
-			if (scale < 1)
-				scale = 1;
-		}
-
-		push(args, 'quanta');
-		for (let i = 0; i < length(weights); i++)
-			push(args, '' + (weights[i] * scale));
-	}
-
-	push(args, 'priomap');
-	for (let p in priomap)
-		push(args, p);
-
-	return { args, strict_n, wrr_n };
-}
-
-function has_our_ets(dev) {
-	let res = command([ 'tc', 'qdisc', 'show', 'dev', dev ]);
-	if (!res.ok)
-		return false;
-	for (let line in split(res.output, '\n')) {
-		let fields = split(trim(line), /\s+/);
-		if (fields[0] == 'qdisc' && fields[1] == 'ets' && fields[2] == '10:')
-			return true;
-	}
-	return false;
-}
-
-function port_offloaded(dev) {
-	let res = command([ 'tc', 'qdisc', 'show', 'dev', dev ]);
-	if (!res.ok)
-		return false;
-
-	let htb = false, ets = false;
-	for (let line in split(res.output, '\n')) {
-		let f = split(trim(line), /\s+/);
-		if (f[0] != 'qdisc')
-			continue;
-		if (f[1] == 'htb' && index(f, 'offloaded') >= 0)
-			htb = true;
-		if (f[1] == 'ets' && index(f, 'offloaded') >= 0)
-			ets = true;
-	}
-
-	return htb && ets;
-}
-
-function apply_port(sec, previous_owned, pon_info) {
-	let dev = trim('' + (sec.device || ''));
-	if (index(MANAGED_DEVS, dev) < 0)
-		return { ok: false, error: 'unsupported-device', device: dev };
-
-	if (!fs.access('/sys/class/net/' + dev))
-		return { ok: false, error: 'device-missing', device: dev };
-
-	let rate = parse_int(sec.rate, null, 64, 10000000);
-	let quantum = parse_int(sec.quantum, 1514, 512, 65535);
-	if (rate == null || quantum == null)
-		return { ok: false, error: 'invalid-rate-or-quantum', device: dev };
-
-	let channel = null;
-	if (dev == 'pon0' && (sec.channel == null || sec.channel == '' || sec.channel == 'auto')) {
-		channel = pon_info.channel;
-		if (pon_info.high_channel != null)
-			log_msg(sprintf('pon0 active channel %d exceeds QDMA 0..3 range, folded to %d',
-					pon_info.high_channel, channel));
-	} else if (sec.channel == 'auto') {
-		/* eth0 egress channel is the DSA port index of the LAN port that
-		 * carries the traffic (lan3 -> 3); it cannot be auto-detected from
-		 * the datapath counters, so require an explicit value.
-		 */
-		return { ok: false, error: 'channel-required', device: dev };
-	} else {
-		channel = parse_int(sec.channel, 1, 0, 3);
-	}
-	if (channel == null)
-		return { ok: false, error: 'invalid-channel', device: dev };
-
-	let root = root_qdisc(dev);
-	let prev = previous_owned[dev];
-	if (root && !(root.kind == 'htb' && root.handle == '1:') && index(DEFAULT_QDISCS, root.kind) < 0)
-		return { ok: false, error: 'qdisc-conflict', device: dev };
-
-	if (root && root.kind == 'htb' && root.handle == '1:') {
-		/* Recover from a previous run that died halfway: the ETS handle
-		 * below is our own convention, so it doubles as an ownership mark
-		 * even when the state file lost the record.
-		 */
-		if (prev == null && !has_our_ets(dev))
-			return { ok: false, error: 'ownership-conflict', device: dev };
-		/* A populated classful qdisc cannot be replaced in place, so tear
-		 * it down first: this also clears the driver's qos_channel_map bit
-		 * and restores real_num_tx_queues.
-		 */
-		let del_res = command([ 'tc', 'qdisc', 'del', 'dev', dev, 'root', 'handle', '1:' ]);
-		if (!del_res.ok)
-			return { ok: false, error: 'remove-failed', device: dev, detail: del_res.output };
-	}
-
-	let minor = (channel == 0) ? 4 : channel;
-	let minor_hex = sprintf('%x', minor);
-
-	let r1 = command([ 'tc', 'qdisc', 'replace', 'dev', dev, 'root', 'handle', '1:',
-			   'htb', 'offload', 'default', minor_hex ]);
-	if (!r1.ok)
-		return { ok: false, error: 'htb-root-failed', device: dev, detail: r1.output };
-
-	let r2 = command([ 'tc', 'class', 'replace', 'dev', dev, 'parent', '1:',
-			   'classid', '1:' + minor_hex, 'htb', 'rate', rate + 'kbit',
-			   'quantum', '' + quantum ]);
-	if (!r2.ok) {
-		command([ 'tc', 'qdisc', 'del', 'dev', dev, 'root', 'handle', '1:' ]);
-		return { ok: false, error: 'htb-class-failed', device: dev, detail: r2.output };
-	}
-
-	let ets = build_ets_args(dev, minor_hex, sec.sched_mode, sec.nstrict, sec.wrr_weights);
-	let r3 = command(ets.args);
-	if (!r3.ok) {
-		command([ 'tc', 'qdisc', 'del', 'dev', dev, 'root', 'handle', '1:' ]);
-		return { ok: false, error: 'ets-failed', device: dev, detail: r3.output };
-	}
-
-	/* tc accepts the commands even when the driver declines to offload
-	 * (sch_ets just returns early if tc_can_offload() is false), which
-	 * would leave a silent software fallback. Only trust the result when
-	 * both qdiscs report the offloaded flag.
-	 */
-	if (!port_offloaded(dev)) {
-		command([ 'tc', 'qdisc', 'del', 'dev', dev, 'root', 'handle', '1:' ]);
-		return { ok: false, error: 'offload-not-active', device: dev };
-	}
-
-	return {
-		ok: true,
-		device: dev,
-		channel: channel,
-		minor: minor_hex,
-		rate: rate,
-		quantum: quantum,
-		nstrict: ets.strict_n,
-		wrr: ets.wrr_n,
-		offloaded: true
-	};
 }
 
 function split_tokens(val) {
@@ -418,6 +168,18 @@ function valid_port_token(t) {
 
 function fmt_set(items) {
 	return length(items) == 1 ? items[0] : ('{ ' + join(', ', items) + ' }');
+}
+
+function flow_class(dscp) {
+	return FLOW_VALID | (dscp << 24);
+}
+
+function mark_action(family, dscp, qid, remember) {
+	let action = sprintf('%s dscp set %d meta priority set 0:%d', family, dscp, qid);
+	if (remember)
+		action += sprintf(' ct mark set ct mark & 0x%08x | 0x%08x', 0xffffffff ^ FLOW_MASK,
+				  flow_class(dscp));
+	return action + ' counter return';
 }
 
 function emit_rule_lines(lines, sec, qid_table) {
@@ -454,24 +216,24 @@ function emit_rule_lines(lines, sec, qid_table) {
 		let dip6 = filter(dips, (a) => index(a, ':') >= 0);
 
 		if (length(sips) == 0 && length(dips) == 0) {
-			push(lines, sprintf('\t\tmeta l4proto icmp ip dscp set %d meta priority set 0:%d counter comment "%s"',
-					    dscp, prio, name));
-			push(lines, sprintf('\t\tmeta l4proto icmpv6 ip6 dscp set %d meta priority set 0:%d counter comment "%s"',
-					    dscp, prio, name));
+			push(lines, sprintf('\t\tmeta l4proto icmp %s comment "%s"',
+					    mark_action('ip', dscp, prio, true), name));
+			push(lines, sprintf('\t\tmeta l4proto icmpv6 %s comment "%s"',
+					    mark_action('ip6', dscp, prio, true), name));
 		} else {
 			if ((length(sips) == 0 || length(sip4) > 0) && (length(dips) == 0 || length(dip4) > 0)) {
 				let cond = 'meta l4proto icmp';
 				if (length(sip4) > 0) cond += ' ip saddr ' + fmt_set(sip4);
 				if (length(dip4) > 0) cond += ' ip daddr ' + fmt_set(dip4);
-				push(lines, sprintf('\t\t%s ip dscp set %d meta priority set 0:%d counter comment "%s"',
-						    cond, dscp, prio, name));
+				push(lines, sprintf('\t\t%s %s comment "%s"',
+						    cond, mark_action('ip', dscp, prio, true), name));
 			}
 			if ((length(sips) == 0 || length(sip6) > 0) && (length(dips) == 0 || length(dip6) > 0)) {
 				let cond = 'meta l4proto icmpv6';
 				if (length(sip6) > 0) cond += ' ip6 saddr ' + fmt_set(sip6);
 				if (length(dip6) > 0) cond += ' ip6 daddr ' + fmt_set(dip6);
-				push(lines, sprintf('\t\t%s ip6 dscp set %d meta priority set 0:%d counter comment "%s"',
-						    cond, dscp, prio, name));
+				push(lines, sprintf('\t\t%s %s comment "%s"',
+						    cond, mark_action('ip6', dscp, prio, true), name));
 			}
 		}
 		return;
@@ -524,58 +286,133 @@ function emit_rule_lines(lines, sec, qid_table) {
 				push(parts, 'th sport ' + fmt_set(d.sp));
 			if (length(d.dp) > 0)
 				push(parts, 'th dport ' + fmt_set(d.dp));
-			push(lines, sprintf('\t\t%s %s dscp set %d meta priority set 0:%d counter comment "%s"',
-					    join(' ', parts), fam, dscp, prio, name));
+			push(lines, sprintf('\t\t%s %s comment "%s"',
+					    join(' ', parts), mark_action(fam, dscp, prio, true), name));
 		}
 	}
 }
 
-function apply_nft(uci, trust_lan_dscp, qid_table) {
-	let elems = [];
+function nft_iface(value) {
+	let name = '' + (value ?? '');
+	return match(name, /^[A-Za-z0-9_.:-]{1,15}$/) ? name : null;
+}
+
+function priority_nft(uci, g, qid) {
+	let wan = nft_iface(g.wan_interface);
+	if (wan == null) {
+		let status = command([ 'ubus', 'call', 'network.interface.wan', 'status' ]);
+		if (status.ok) {
+			try { wan = nft_iface(json(status.output).l3_device); }
+			catch (e) {}
+		}
+	}
+	if (wan == null)
+		return { ok: false, output: 'wan-interface-unavailable' };
+
+	let trust = is_enabled(g.trust_lan_dscp ?? '1');
+	let trusted = nft_iface(g.trusted_interface ?? 'br-lan');
+	if (trust && trusted == null)
+		return { ok: false, output: 'invalid-trusted-interface' };
+	let source = '' + (g.trusted_ipv4 ?? '');
+	if (source != '' && (!valid_ip_token(source) || index(source, ':') >= 0))
+		return { ok: false, output: 'invalid-trusted-ipv4' };
+
+	let classes = [];
 	for (let dscp = 0; dscp < 64; dscp++)
-		push(elems, sprintf('%d : 0:%d', dscp, qid_table[dscp]));
+		push(classes, sprintf('0x%08x : jump restore_%d', flow_class(dscp), dscp));
 
 	let lines = [
 		'table inet airoha_hwqos',
 		'delete table inet airoha_hwqos',
 		'table inet airoha_hwqos {',
-		'\tmap qidmap {',
-		'\t\ttype dscp : classid',
-		'\t\telements = { ' + join(', ', elems) + ' }',
-		'\t}',
-		'\tchain mark_dscp {',
-		'\t\ttype filter hook forward priority -10; policy accept;'
+		' map flow_restore { type mark : verdict; elements = { ' + join(', ', classes) + ' }; }'
 	];
-
-	if (trust_lan_dscp) {
-		/* Preserved LAN markings still have to drive skb->priority, else
-		 * the non-offloaded half of those flows falls back to QID 0.
-		 */
-		push(lines, '\t\tip dscp != cs0 meta priority set ip dscp map @qidmap counter return comment "preserve-lan-dscp-v4"');
-		push(lines, '\t\tip6 dscp != cs0 meta priority set ip6 dscp map @qidmap counter return comment "preserve-lan-dscp-v6"');
+	for (let dscp = 0; dscp < 64; dscp++) {
+		push(lines, sprintf(' chain restore_%d {', dscp));
+		for (let fam in [ 'ip', 'ip6' ])
+			push(lines, '  ' + mark_action(fam, dscp, qid[dscp], false));
+		push(lines, ' }');
 	}
+	push(lines, ' chain new_flow {');
 
-	let rule_count = 0;
+	let rules = 0;
 	uci.foreach('airoha-hwqos', 'rule', (sec) => {
 		let before = length(lines);
-		emit_rule_lines(lines, sec, qid_table);
+		emit_rule_lines(lines, sec, qid);
 		if (length(lines) > before)
-			rule_count++;
+			rules++;
 	});
 
-	push(lines, '\t}');
+	if (trust) {
+		let path = sprintf('iifname "%s" oifname "%s"', trusted, wan);
+		let families = source == '' ? [ 'ip', 'ip6' ] : [ 'ip' ];
+		for (let fam in families) {
+			let match_path = path + (source == '' ? '' : ' ip saddr ' + source);
+			for (let dscp = 1; dscp < 64; dscp++)
+				push(lines, sprintf('  %s %s dscp %d %s', match_path, fam, dscp,
+						    mark_action(fam, dscp, qid[dscp], true)));
+		}
+	}
+
+	for (let fam in [ 'ip', 'ip6' ]) {
+		push(lines, sprintf('  oifname "%s" %s', wan, mark_action(fam, 0, qid[0], true)));
+		push(lines, '  ' + mark_action(fam, 0, qid[0], false));
+	}
+	push(lines, ' }');
+	push(lines, ' chain route_flow {');
+	push(lines, sprintf('  ct mark & 0x%08x vmap @flow_restore', FLOW_MASK));
+	push(lines, sprintf('  ct mark & 0x%08x != 0 return', FLOW_VALID));
+	push(lines, '  jump new_flow');
+	push(lines, ' }');
+	push(lines, ' chain mark_dscp { type filter hook forward priority -10; policy accept;');
+	push(lines, sprintf('  oifname "%s" jump route_flow', wan));
+	push(lines, sprintf('  iifname "%s" jump route_flow', wan));
+	push(lines, ' }');
+	push(lines, ' chain mark_output { type filter hook output priority -10; policy accept;');
+	for (let fam in [ 'ip', 'ip6' ]) {
+		let path = sprintf('  oifname "%s" ', wan);
+		let icmp = fam == 'ip' ? 'icmp' : 'icmpv6';
+		let control = mark_action(fam, 40, qid[40], false);
+		push(lines, path + 'meta l4proto { tcp, udp } th dport { 53, 853 } ' + control);
+		push(lines, path + 'meta l4proto ' + icmp + ' ' + control);
+		push(lines, path + mark_action(fam, 0, qid[0], false));
+	}
+	push(lines, ' }');
 	push(lines, '}');
 
 	fs.mkdir('/tmp/etc');
 	fs.writefile(NFT_FILE, join('\n', lines) + '\n');
 	let res = command([ 'nft', '-f', NFT_FILE ]);
-	return { ok: res.ok, rules: rule_count, output: res.output };
+	return { ok: res.ok, rules, output: res.output, wan };
 }
 
-function clear_nft() {
-	command([ 'nft', 'delete', 'table', 'inet', 'airoha_hwqos' ]);
-	if (fs.access(NFT_FILE))
-		fs.unlink(NFT_FILE);
+function pon_sched_state() {
+	let line = trim(fs.readfile(PON_SCHED) || '');
+	let parsed = match(line, /^channel=(-?[0-9]+) mode=(-?[0-9]+) meter=(-?[0-9]+) managed=(-?[0-9]+)( weights=([0-9,]+))?$/);
+	if (!parsed)
+		return null;
+	return { channel: int(parsed[1]), mode: int(parsed[2]), meter: int(parsed[3]),
+		 managed: int(parsed[4]), weights: split(parsed[6] || '', ',') };
+}
+
+function configure_pon_sched() {
+	let before = pon_sched_state();
+	if (!before)
+		return { ok: false, error: 'standalone-scheduler-unavailable' };
+	let programmed = fs.writefile(PON_SCHED, 'hybrid\n');
+	let after = pon_sched_state();
+	if (!programmed || !after || after.channel < 0 || after.meter != 0 ||
+	    after.mode != 4 || after.managed != after.channel ||
+	    join(',', after.weights) != '8,38,18,18,18,0,0,0')
+		return { ok: false, error: 'standalone-scheduler-not-active', status: after };
+	return { ok: true, status: after };
+}
+
+function restore_pon_sched() {
+	let before = pon_sched_state();
+	if (before && before.managed >= 0 && !fs.writefile(PON_SCHED, 'restore\n'))
+		return 'standalone-scheduler-restore-failed';
+	return null;
 }
 
 function save_state(state) {
@@ -585,24 +422,29 @@ function save_state(state) {
 	}
 }
 
+function clear_nft() {
+	command([ 'nft', 'delete', 'table', 'inet', 'airoha_hwqos' ]);
+	if (fs.access(NFT_FILE))
+		fs.unlink(NFT_FILE);
+}
+
 function teardown() {
 	let state = read_json(STATE);
 	let previous = state.owned || {};
 	let errors = {};
 
+	let sched_error = restore_pon_sched();
+	if (sched_error)
+		errors['pon0'] = sched_error;
 	clear_nft();
 	if (fs.access(DSCP_QID_PATH))
 		fs.writefile(DSCP_QID_PATH, 'reset\n');
 
-	for (let dev in MANAGED_DEVS) {
-		let err = remove_port_qdisc(dev, previous[dev]);
-		if (err)
-			errors[dev] = err;
-	}
+	let owned = cleanup_legacy_qdiscs(previous, errors);
 
 	save_state({
 		enabled: false,
-		owned: {},
+		owned,
 		errors: errors,
 		dscp_map: null,
 		nft: null
@@ -613,80 +455,59 @@ function teardown() {
 function start() {
 	let uci = cursor();
 	let g = uci.get_all('airoha-hwqos', 'global') || {};
-	if (!is_enabled(g.enabled ?? '1'))
+	if (!is_enabled(g.enabled ?? '0'))
 		return teardown();
 
-	let state = read_json(STATE);
-	let previous = state.owned || {};
-	let owned = {};
-	let errors = {};
-	let pon_info = detect_pon_channel();
-
+	let previous = read_json(STATE).owned || {};
+	let errs = {};
 	let qid = build_qid_table(uci);
-	let dscp_res = apply_dscp_map(qid.table);
-	dscp_res.overrides = qid.overrides;
-
-	let seen_dev = {};
-	uci.foreach('airoha-hwqos', 'port', (sec) => {
-		let dev = trim('' + (sec.device || ''));
-		if (!is_enabled(sec.enabled))
-			return;
-		if (seen_dev[dev]) {
-			errors[dev] = 'duplicate-device';
-			return;
-		}
-		seen_dev[dev] = true;
-
-		let res = apply_port(sec, previous, pon_info);
-		if (res.ok)
-			owned[dev] = res;
-		else
-			errors[dev || sec['.name']] = res.error;
-	});
-
-	for (let dev in MANAGED_DEVS) {
-		if (!seen_dev[dev]) {
-			let err = remove_port_qdisc(dev, previous[dev]);
-			if (err)
-				errors[dev] = err;
+	let dscp = null, nft = null, scheduler = null;
+	let owned = cleanup_legacy_qdiscs(previous, errs);
+	let previous_map = null;
+	let prior_sched = null;
+	if (length(keys(errs)) == 0) {
+		prior_sched = pon_sched_state();
+		scheduler = configure_pon_sched();
+		if (!scheduler.ok)
+			errs['pon0'] = scheduler.error;
+	}
+	if (length(keys(errs)) == 0) {
+		previous_map = fs.readfile(DSCP_QID_PATH);
+		dscp = apply_dscp_map(qid.table);
+		if (!dscp.applied)
+			errs['dscp'] = dscp.reason;
+	}
+	if (length(keys(errs)) == 0) {
+		nft = priority_nft(uci, g, qid.table);
+		if (!nft.ok)
+			errs['nft'] = nft.output || 'nft-apply-failed';
+	}
+	if (length(keys(errs)) != 0) {
+		if (previous_map &&
+		    !fs.writefile(DSCP_QID_PATH, replace(trim(previous_map), '\n', ' ') + '\n'))
+			errs['dscp_rollback'] = 'dscp-qid-restore-failed';
+		if (prior_sched && prior_sched.managed < 0) {
+			let error = restore_pon_sched();
+			if (error)
+				errs['scheduler_rollback'] = error;
 		}
 	}
 
-	let nft_res = apply_nft(uci, is_enabled(g.trust_lan_dscp ?? '1'), qid.table);
-	if (!nft_res.ok)
-		errors['nft'] = nft_res.output || 'nft-apply-failed';
-
-	save_state({
-		enabled: true,
-		pon_channel: pon_info.channel,
-		pon_high_channel: pon_info.high_channel,
-		owned: owned,
-		errors: errors,
-		dscp_map: dscp_res,
-		nft: nft_res
-	});
-
-	return length(keys(errors)) == 0 ? 0 : 1;
+	save_state({ enabled: true, owned, errors: errs,
+		     dscp_map: dscp, nft, scheduler });
+	return length(keys(errs)) == 0 ? 0 : 1;
 }
 
-/* The PON channel can only be detected once there is live traffic in
- * /sys/kernel/debug/airoha-xpon-pon0/datapath, which is usually not the case
- * when the init script runs at boot. Re-check later and re-apply if it moved.
- */
+/* Recheck after the PON data bearer has had time to come back. */
 function rescan() {
 	let state = read_json(STATE);
 	if (!state.enabled)
 		return 0;
-
-	let info = detect_pon_channel();
-	if (!info.detected)
+	let live = pon_sched_state();
+	if (state.scheduler?.ok && live && live.channel == state.scheduler.status.channel &&
+	    live.managed == live.channel && live.meter == 0 && live.mode == 4 &&
+	    join(',', live.weights) == '8,38,18,18,18,0,0,0')
 		return 0;
-
-	if (info.channel == state.pon_channel && info.high_channel == state.pon_high_channel)
-		return 0;
-
-	log_msg(sprintf('PON active channel changed from %s to %d, re-applying',
-			state.pon_channel ?? 'unknown', info.channel));
 	return start();
 }
 

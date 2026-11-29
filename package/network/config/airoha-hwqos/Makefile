@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=airoha-hwqos
-PKG_RELEASE:=1
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=PonWrt
 
@@ -13,13 +13,12 @@ define Package/airoha-hwqos
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Airoha AN758x PPE + QDMA Hardware QoS
-  DEPENDS:=@TARGET_airoha +ucode +tc +kmod-sched-core +kmod-sched-ets
+  DEPENDS:=@TARGET_airoha +ucode
 endef
 
 define Package/airoha-hwqos/description
-Configures hardware-offloaded QoS for Airoha AN7581/AN7583 SoCs:
-QDMA HTB port shaping, QDMA 8-queue ETS (SP/WRR) hardware scheduling,
-PPE DSCP-to-QID queue mapping, and pre-offload nftables DSCP marking.
+Classifies traffic before PPE flow offload and configures strict and
+weighted transmit priorities on the Airoha PON uplink.
 endef
 
 define Build/Compile

@@ -1,0 +1,320 @@
+Subject: net: airoha: support PON transmit scheduling without HTB
+
+Expose the live data bearer scheduler and let pon0 manage it independently
+of the HTB qdisc and egress meter. Snapshot and restore the prior weights
+and mode when the standalone policy takes ownership.
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3267,41 +3267,62 @@
+ 	return phylink_ethtool_ksettings_set(dev->phylink, cmd);
+ }
+ 
++static int airoha_qdma_tx_weight(struct airoha_qdma *qdma, int channel,
++				 int queue, u16 *weight, bool write)
++{
++	u32 cmd, status;
++	int err;
++
++	cmd = FIELD_PREP(TWRR_CHAN_IDX_MASK, channel) |
++	      FIELD_PREP(TWRR_QUEUE_IDX_MASK, queue);
++	if (write)
++		cmd |= TWRR_RW_CMD_MASK | FIELD_PREP(TWRR_VALUE_MASK, *weight);
++
++	airoha_qdma_wr(qdma, REG_TXWRR_WEIGHT_CFG, cmd);
++	err = read_poll_timeout(airoha_qdma_rr, status, status & TWRR_RW_CMD_DONE,
++				USEC_PER_MSEC, 10 * USEC_PER_MSEC, true, qdma,
++				REG_TXWRR_WEIGHT_CFG);
++	if (!err && !write)
++		*weight = FIELD_GET(TWRR_VALUE_MASK, status);
++
++	return err;
++}
++
++static int airoha_qdma_program_tx_sched(struct airoha_qdma *qdma, int channel,
++				       enum tx_sched_mode mode,
++				       const u16 *weights, u8 n_weights)
++{
++	u32 mask = CHAN_QOS_MODE_MASK(channel % 8);
++	int i;
++
++	for (i = 0; i < n_weights; i++) {
++		u16 weight = weights[i];
++		int err;
++
++		err = airoha_qdma_tx_weight(qdma, channel, i, &weight, true);
++		if (err)
++			return err;
++	}
++
++	airoha_qdma_rmw(qdma, REG_CHAN_QOS_MODE(channel >> 3), mask,
++			__field_prep(mask, mode));
++	return 0;
++}
++
+ static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
+ 					 int channel, enum tx_sched_mode mode,
+ 					 const u16 *weights, u8 n_weights)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+-	struct airoha_qdma *qdma;
++	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
+ 	int i;
+ 
+-	qdma = airoha_qdma_deref(dev);
+ 	for (i = 0; i < AIROHA_NUM_QOS_QUEUES; i++)
+ 		airoha_qdma_clear(qdma, REG_QUEUE_CLOSE_CFG(channel),
+ 				  TXQ_DISABLE_CHAN_QUEUE_MASK(channel, i));
+ 
+-	for (i = 0; i < n_weights; i++) {
+-		u32 status;
+-		int err;
+-
+-		airoha_qdma_wr(qdma, REG_TXWRR_WEIGHT_CFG,
+-			       TWRR_RW_CMD_MASK |
+-			       FIELD_PREP(TWRR_CHAN_IDX_MASK, channel) |
+-			       FIELD_PREP(TWRR_QUEUE_IDX_MASK, i) |
+-			       FIELD_PREP(TWRR_VALUE_MASK, weights[i]));
+-		err = read_poll_timeout(airoha_qdma_rr, status,
+-					status & TWRR_RW_CMD_DONE,
+-					USEC_PER_MSEC, 10 * USEC_PER_MSEC,
+-					true, qdma, REG_TXWRR_WEIGHT_CFG);
+-		if (err)
+-			return err;
+-	}
+-
+-	airoha_qdma_rmw(qdma, REG_CHAN_QOS_MODE(channel >> 3),
+-			CHAN_QOS_MODE_MASK(channel),
+-			__field_prep(CHAN_QOS_MODE_MASK(channel), mode));
+-
+-	return 0;
++	return airoha_qdma_program_tx_sched(qdma, channel, mode, weights,
++					    n_weights);
+ }
+ 
+ static int airoha_qdma_set_tx_prio_sched(struct net_device *dev, int channel)
+@@ -3671,6 +3692,201 @@
+ 
+ 	return 0;
+ }
++
++/* Use the live PON bearer table. A shared policy must not silently change a
++ * different T-CONT if several data bearers are provisioned.
++ */
++static int airoha_pon_qos_channel(struct airoha_gdm_dev *dev)
++{
++	const struct airoha_pon_flow_table *table;
++	int channel = -ENOLINK;
++	u32 tag;
++	int i;
++
++	rcu_read_lock();
++	tag = READ_ONCE(dev->pon_qdma_tag);
++	if (tag & AIROHA_PON_QDMA_EPON) {
++		if (tag & AIROHA_PON_QDMA_VALID)
++			channel = FIELD_GET(AIROHA_PON_QDMA_TCONT_MASK, tag);
++		goto out;
++	}
++
++	table = rcu_dereference(dev->pon_flow_table);
++	if (!table)
++		goto out;
++
++	for (i = 0; i < table->count; i++) {
++		int next;
++
++		tag = table->entries[i].tag;
++		if (!(tag & AIROHA_PON_QDMA_VALID))
++			continue;
++		next = FIELD_GET(AIROHA_PON_QDMA_TCONT_MASK, tag);
++		if (channel >= 0 && channel != next) {
++			channel = -EOPNOTSUPP;
++			break;
++		}
++		channel = next;
++	}
++out:
++	rcu_read_unlock();
++	if (channel >= AIROHA_NUM_QOS_CHANNELS)
++		return -EOPNOTSUPP;
++	return channel;
++}
++
++static int airoha_pon_qos_meter_enabled(struct airoha_qdma *qdma, int channel)
++{
++	u32 config;
++	int mode, err;
++
++	if (!(airoha_qdma_rr(qdma, REG_EGRESS_TRTCM_CFG) & EGRESS_TRTCM_EN_MASK))
++		return 0;
++	for (mode = 0; mode <= TRTCM_PEAK_MODE; mode++) {
++		err = airoha_qdma_get_trtcm_param(qdma, channel, REG_EGRESS_TRTCM_CFG,
++						TRTCM_MISC_MODE, mode, &config, NULL);
++		if (err)
++			return err;
++		if (config & TRTCM_METER_MODE)
++			return 1;
++	}
++
++	return 0;
++}
++
++static u8 airoha_pon_qos_mode(struct airoha_qdma *qdma, int channel)
++{
++	return (airoha_qdma_rr(qdma, REG_CHAN_QOS_MODE(channel >> 3)) >>
++		((channel % 8) * 4)) & 7;
++}
++
++static int airoha_pon_qos_restore(struct airoha_gdm_dev *dev,
++				  struct airoha_qdma *qdma)
++{
++	int err, channel = dev->pon_qos_channel;
++
++	if (!dev->pon_qos_active)
++		return 0;
++	err = airoha_qdma_program_tx_sched(qdma, channel, dev->pon_qos_saved_mode,
++					  dev->pon_qos_saved_weights,
++					  ARRAY_SIZE(dev->pon_qos_saved_weights));
++	if (err)
++		return err;
++	clear_bit(channel, qdma->qos_channel_map);
++	dev->pon_qos_active = false;
++	return 0;
++}
++
++static ssize_t hwqos_sched_show(struct device *device,
++				struct device_attribute *attr, char *buf)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(to_net_dev(device));
++	struct airoha_qdma *qdma;
++	int channel, mode = -1, meter = -1, i;
++	u16 weights[AIROHA_NUM_QOS_QUEUES] = {};
++	bool weights_valid = true;
++	ssize_t len;
++
++	if (!rtnl_trylock())
++		return restart_syscall();
++	qdma = airoha_qdma_deref(dev);
++	channel = airoha_pon_qos_channel(dev);
++	if (channel >= 0) {
++		mode = airoha_pon_qos_mode(qdma, channel);
++		meter = airoha_pon_qos_meter_enabled(qdma, channel);
++		for (i = 0; i < ARRAY_SIZE(weights); i++)
++			if (airoha_qdma_tx_weight(qdma, channel, i, &weights[i], false)) {
++				weights_valid = false;
++				break;
++			}
++	}
++	len = sysfs_emit(buf, "channel=%d mode=%d meter=%d managed=%d",
++			 channel, mode, meter,
++			 dev->pon_qos_active ? dev->pon_qos_channel : -1);
++	if (channel >= 0 && weights_valid)
++		len += sysfs_emit_at(buf, len, " weights=%u,%u,%u,%u,%u,%u,%u,%u",
++				     weights[0], weights[1], weights[2], weights[3],
++				     weights[4], weights[5], weights[6], weights[7]);
++	len += sysfs_emit_at(buf, len, "\n");
++	rtnl_unlock();
++	return len;
++}
++
++static ssize_t hwqos_sched_store(struct device *device,
++				 struct device_attribute *attr, const char *buf,
++				 size_t count)
++{
++	/* Queues 0-4: background, best effort, and three available classes.
++	 * Queues 5-7: strict priority, using the same mode as ETS strict 3.
++	 */
++	static const u16 weights[AIROHA_NUM_QOS_QUEUES] = {
++		8, 38, 18, 18, 18, 0, 0, 0
++	};
++	struct airoha_gdm_dev *dev = netdev_priv(to_net_dev(device));
++	struct airoha_qdma *qdma;
++	int channel, err, i;
++
++	if (!sysfs_streq(buf, "hybrid") && !sysfs_streq(buf, "restore"))
++		return -EINVAL;
++	if (!rtnl_trylock())
++		return restart_syscall();
++
++	qdma = airoha_qdma_deref(dev);
++	channel = airoha_pon_qos_channel(dev);
++	if (sysfs_streq(buf, "restore") ||
++	    (dev->pon_qos_active && dev->pon_qos_channel != channel)) {
++		err = airoha_pon_qos_restore(dev, qdma);
++		if (err || sysfs_streq(buf, "restore"))
++			goto out;
++	}
++	if (channel < 0) {
++		err = channel;
++		goto out;
++	}
++
++	err = airoha_pon_qos_meter_enabled(qdma, channel);
++	if (err) {
++		if (err > 0)
++			err = -EBUSY;
++		goto out;
++	}
++
++	if (!dev->pon_qos_active) {
++		if (test_bit(channel, qdma->qos_channel_map)) {
++			err = -EBUSY;
++			goto out;
++		}
++		for (i = 0; i < ARRAY_SIZE(dev->pon_qos_saved_weights); i++) {
++			err = airoha_qdma_tx_weight(qdma, channel, i,
++						   &dev->pon_qos_saved_weights[i], false);
++			if (err)
++				goto out;
++		}
++		dev->pon_qos_saved_mode = airoha_pon_qos_mode(qdma, channel);
++		dev->pon_qos_channel = channel;
++		dev->pon_qos_active = true;
++		set_bit(channel, qdma->qos_channel_map);
++	}
++
++	err = airoha_qdma_program_tx_sched(qdma, channel, TC_SCH_WRR5, weights,
++					  ARRAY_SIZE(weights));
++	if (err)
++		airoha_pon_qos_restore(dev, qdma);
++out:
++	rtnl_unlock();
++	return err ? err : count;
++}
++
++static DEVICE_ATTR_RW(hwqos_sched);
++
++static struct attribute *airoha_pon_qos_attrs[] = {
++	&dev_attr_hwqos_sched.attr,
++	NULL
++};
++
++static const struct attribute_group airoha_pon_qos_group = {
++	.attrs = airoha_pon_qos_attrs,
++};
+ 
+ static int airoha_tc_htb_modify_queue(struct net_device *dev,
+ 				      struct tc_htb_qopt_offload *opt)
+@@ -4739,6 +4955,9 @@
+ 			if (!dev)
+ 				continue;
+ 
++			if (test_bit(AIROHA_DEV_F_PON, &dev->flags))
++				netdev_from_priv(dev)->sysfs_groups[0] = &airoha_pon_qos_group;
++
+ 			err = register_netdev(netdev_from_priv(dev));
+ 			if (err)
+ 				return err;
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -709,6 +709,10 @@
+ 	unsigned long flags;
+ 	int nbq;
+ 
++	bool pon_qos_active;
++	u8 pon_qos_channel;
++	u8 pon_qos_saved_mode;
++	u16 pon_qos_saved_weights[AIROHA_NUM_QOS_QUEUES];
+ 	u32 pon_qdma_tag;
+ 	struct airoha_pon_flow_table __rcu *pon_flow_table;
+ 	const struct airoha_pon_link_ops *pon_link_ops;

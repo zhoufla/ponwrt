@@ -10,12 +10,6 @@ msgstr "Airoha 硬件 QoS"
 msgid "Hardware QoS Status"
 msgstr "硬件 QoS 状态"
 
-msgid "Physical Port Shapers"
-msgstr "物理端口硬件整形"
-
-msgid "Hardware Queue Counters (QDMA ETS)"
-msgstr "QDMA 硬件队列计数（ETS）"
-
 msgid "Pre-Offload DSCP Marking Hits"
 msgstr "流卸载前 DSCP 标记命中统计"
 
@@ -34,41 +28,14 @@ msgstr "启用硬件 QoS"
 msgid "Trust LAN DSCP"
 msgstr "信任下游路由器 DSCP"
 
-msgid "Preserve non-zero DSCP values sent by a downstream router (recommended in double-NAT setups)."
-msgstr "保留下游路由（如主路由）发来的非零 DSCP 标记，推荐在双 NAT 架构下开启。"
-
-msgid "Port Shaper & QDMA Scheduler"
-msgstr "端口硬件限速与 QDMA 队列调度"
-
-msgid "Device"
-msgstr "物理接口"
-
-msgid "Link"
-msgstr "链路状态"
-
-msgid "Hardware HTB"
-msgstr "硬件 HTB 限速"
-
 msgid "Scheduler"
 msgstr "调度模式"
-
-msgid "Packets / Drops"
-msgstr "发包 / 丢包"
 
 msgid "Hardware Queue"
 msgstr "硬件队列"
 
 msgid "Type"
 msgstr "调度类型"
-
-msgid "Packets"
-msgstr "报文数"
-
-msgid "Bytes"
-msgstr "字节数"
-
-msgid "Drops"
-msgstr "丢包数"
 
 msgid "Marking Rule"
 msgstr "打标规则"
@@ -84,33 +51,6 @@ msgstr "全局设置"
 
 msgid "Enable"
 msgstr "启用"
-
-msgid "QDMA Channel"
-msgstr "QDMA 通道"
-
-msgid "Auto (active T-CONT)"
-msgstr "自动（探测活跃 T-CONT）"
-
-msgid "Rate (kbit/s)"
-msgstr "限速 (kbit/s)"
-
-msgid "Schedule Mode"
-msgstr "调度模式"
-
-msgid "Hybrid (SP + WRR)"
-msgstr "混合（高优严格优先 + 低优 WRR）"
-
-msgid "All Strict Priority (8 SP)"
-msgstr "全严格优先（8 级 SP）"
-
-msgid "All Weighted (8 WRR)"
-msgstr "全加权轮询（8 级 WRR）"
-
-msgid "Strict Queues (Hybrid)"
-msgstr "严格优先队列数"
-
-msgid "WRR Weights (Q0..Qm)"
-msgstr "WRR 权重（Q0..Qm）"
 
 msgid "Pre-Offload DSCP Marking Rules"
 msgstr "流卸载前 DSCP 分类规则"
@@ -154,20 +94,32 @@ msgstr "目的端口"
 msgid "Class / DSCP"
 msgstr "类别 / DSCP"
 
-msgid "Up"
-msgstr "已连接"
-
-msgid "Down"
-msgstr "未连接"
-
 msgid "Active"
 msgstr "已启用"
-
-msgid "Disabled"
-msgstr "未启用"
 
 msgid "Unavailable"
 msgstr "不可用"
 
 msgid "Not configured"
 msgstr "未配置"
+
+msgid "Hardware Queue Map (QDMA)"
+msgstr "QDMA 硬件队列"
+
+msgid "Weight"
+msgstr "权重"
+
+msgid "The table shows the configured queue priorities and weights."
+msgstr "表中显示当前队列的优先级和权重。"
+
+msgid "Sets traffic priorities for the PON uplink. Existing offloaded flows keep their class until they reconnect or expire."
+msgstr "设置 PON 上行流量的优先级。已卸载的连接会保留原分类，直到重新连接或过期。"
+
+msgid "Accept nonzero DSCP from the trusted LAN interface. An optional IPv4 source restricts trust to that source and disables trusted IPv6 marking."
+msgstr "接受可信 LAN 接口的非零 DSCP。指定 IPv4 来源后，只信任该来源的 IPv4 标记。"
+
+msgid "Trusted LAN interface"
+msgstr "可信 LAN 接口"
+
+msgid "Trusted IPv4 source"
+msgstr "可信 IPv4 来源"

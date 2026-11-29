@@ -7,8 +7,7 @@ esac
 [ "$INTERFACE" = "wan" ] || [ "$INTERFACE" = "lan" ] || exit 0
 /etc/init.d/airoha-hwqos enabled || exit 0
 
-# Same lock as the init script: ifup storms used to race with a reload and
-# interleave tc del/add on the same device.
+# Serialize WAN events and service reloads.
 flock -x /var/run/airoha-hwqos.lock -c '/usr/libexec/airoha-hwqos.uc start' || true
 
 # WAN re-dial changes the PON T-CONT; re-detect once traffic settles.

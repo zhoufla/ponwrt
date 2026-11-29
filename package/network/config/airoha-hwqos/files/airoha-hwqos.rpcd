@@ -4,11 +4,11 @@
 import * as fs from 'fs';
 
 const STATE = '/var/run/airoha-hwqos.json';
+const PON_SCHED = '/sys/class/net/pon0/hwqos_sched';
 const PON_DATAPATH = '/sys/kernel/debug/airoha-xpon-pon0/datapath';
 const PON_TX_PKTS = '/sys/class/net/pon0/statistics/tx_packets';
 const PPE_USAGE = '/sys/kernel/debug/ppe/usage';
 const DSCP_QID = '/sys/kernel/debug/ppe/dscp_qid';
-const MANAGED_DEVS = [ 'pon0', 'eth0' ];
 
 function read_json(path) {
 	try { return json(fs.readfile(path) || '{}'); }
@@ -70,77 +70,13 @@ function read_pon_stats() {
 	return res;
 }
 
-function read_port_qdiscs(dev) {
-	if (!fs.access('/sys/class/net/' + dev))
-		return { present: false };
-
-	let carrier = trim(fs.readfile('/sys/class/net/' + dev + '/carrier') || '') == '1';
-	let speed = trim(fs.readfile('/sys/class/net/' + dev + '/speed') || '');
-	let qdiscs = popen_json('tc -j -s qdisc show dev ' + dev) || [];
-	let classes = popen_json('tc -j -s class show dev ' + dev) || [];
-
-	let htb = null;
-	let ets = null;
-	let bands = [];
-
-	for (let q in qdiscs) {
-		if (q.kind == 'htb' && q.root)
-			htb = {
-				handle: q.handle,
-				offloaded: q.offloaded ?? false,
-				packets: q.packets,
-				bytes: q.bytes,
-				drops: q.drops
-			};
-		if (q.kind == 'ets')
-			ets = {
-				handle: q.handle,
-				parent: q.parent,
-				offloaded: q.offloaded ?? false,
-				bands: q.options?.bands,
-				strict: q.options?.strict,
-				quanta: q.options?.quanta,
-				priomap: q.options?.priomap,
-				packets: q.packets,
-				bytes: q.bytes,
-				drops: q.drops
-			};
-	}
-
-	let htb_rate = null;
-	for (let c in classes) {
-		/* tc -j reports "class" for class objects (not "kind"), and keeps
-		 * the shaping rate plus the counters on the object itself.
-		 */
-		let kind = c.class ?? c.kind;
-		if (kind == 'htb') {
-			if (c.rate)
-				htb_rate = c.rate;
-			if (htb != null && c.stats) {
-				htb.packets = c.stats.packets ?? 0;
-				htb.drops = c.stats.drops ?? 0;
-			}
-		}
-		if (kind == 'ets') {
-			push(bands, {
-				classid: c.handle,
-				packets: c.stats?.packets ?? 0,
-				bytes: c.stats?.bytes ?? 0,
-				drops: c.stats?.drops ?? 0,
-				qlen: c.stats?.qlen ?? 0
-			});
-		}
-	}
-
-	return {
-		present: true,
-		carrier: carrier,
-		speed: match(speed, /^[0-9]+$/) ? int(speed) : null,
-		htb: htb,
-		htb_rate: htb_rate,
-		ets: ets,
-		bands: bands
-	};
+function read_pon_scheduler() {
+	let txt = trim(fs.readfile(PON_SCHED) || '');
+	let m = match(txt, /^channel=(-?[0-9]+) mode=(-?[0-9]+) meter=(-?[0-9]+) managed=(-?[0-9]+)( weights=([0-9,]+))?$/);
+	if (!m)
+		return null;
+	return { channel: int(m[1]), mode: int(m[2]), meter: int(m[3]),
+		 managed: int(m[4]), weights: m[6] ? map(split(m[6], ','), (weight) => int(weight)) : [] };
 }
 
 function read_nft_stats() {
@@ -150,7 +86,7 @@ function read_nft_stats() {
 	let rules = [];
 	for (let item in data.nftables) {
 		let r = item.rule;
-		if (!r)
+		if (!r || !r.comment)
 			continue;
 		let pkts = 0;
 		let bytes = 0;
@@ -188,16 +124,13 @@ function read_ppe_usage() {
 
 function status() {
 	let state = read_json(STATE);
-	let ports = {};
-	for (let dev in MANAGED_DEVS)
-		ports[dev] = read_port_qdiscs(dev);
 
 	return {
 		state: state,
 		dscp_qid_supported: !!fs.access(DSCP_QID),
 		pon: read_pon_stats(),
+		pon_scheduler: read_pon_scheduler(),
 		ppe: read_ppe_usage(),
-		ports: ports,
 		nft_rules: read_nft_stats()
 	};
 }
