@@ -1,0 +1,219 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-only
+
+import * as fs from 'fs';
+
+const STATE = '/var/run/airoha-hwqos.json';
+const PON_DATAPATH = '/sys/kernel/debug/airoha-xpon-pon0/datapath';
+const PON_TX_PKTS = '/sys/class/net/pon0/statistics/tx_packets';
+const PPE_USAGE = '/sys/kernel/debug/ppe/usage';
+const DSCP_QID = '/sys/kernel/debug/ppe/dscp_qid';
+const MANAGED_DEVS = [ 'pon0', 'eth0' ];
+
+function read_json(path) {
+	try { return json(fs.readfile(path) || '{}'); }
+	catch (e) { return {}; }
+}
+
+function popen_json(cmd) {
+	let pipe = fs.popen(cmd + ' 2>/dev/null', 'r');
+	if (!pipe)
+		return null;
+	let out = trim(pipe.read('all') || '');
+	let rc = pipe.close();
+	if (rc != 0 || out == '')
+		return null;
+	try { return json(out); }
+	catch (e) { return null; }
+}
+
+function read_pon_stats() {
+	let res = {
+		active_channel: null,
+		channels: {},
+		tx_packets_total: null,
+		tx_packets_submitted: null,
+		hw_ratio: null
+	};
+	let total = trim(fs.readfile(PON_TX_PKTS) || '');
+	if (match(total, /^[0-9]+$/))
+		res.tx_packets_total = int(total);
+
+	let txt = fs.readfile(PON_DATAPATH);
+	if (!txt)
+		return res;
+
+	let best_ch = null;
+	let best_pkts = -1;
+	for (let line in split(txt, '\n')) {
+		let m_sub = match(line, /^tx_packets_submitted:\s*([0-9]+)/);
+		if (m_sub) {
+			res.tx_packets_submitted = int(m_sub[1]);
+			continue;
+		}
+		let m_ch = match(line, /^channel_([0-9]+)_tx_packets:\s*([0-9]+)/);
+		if (m_ch) {
+			let pkts = int(m_ch[2]);
+			res.channels[m_ch[1]] = pkts;
+			if (pkts > best_pkts && pkts > 0) {
+				best_ch = int(m_ch[1]);
+				best_pkts = pkts;
+			}
+		}
+	}
+	res.active_channel = best_ch;
+	if (res.tx_packets_total != null && res.tx_packets_submitted != null && res.tx_packets_total > 0) {
+		let hw = res.tx_packets_total - res.tx_packets_submitted;
+		if (hw < 0) hw = 0;
+		res.hw_ratio = sprintf('%.1f%%', (hw * 100.0) / res.tx_packets_total);
+	}
+	return res;
+}
+
+function read_port_qdiscs(dev) {
+	if (!fs.access('/sys/class/net/' + dev))
+		return { present: false };
+
+	let carrier = trim(fs.readfile('/sys/class/net/' + dev + '/carrier') || '') == '1';
+	let speed = trim(fs.readfile('/sys/class/net/' + dev + '/speed') || '');
+	let qdiscs = popen_json('tc -j -s qdisc show dev ' + dev) || [];
+	let classes = popen_json('tc -j -s class show dev ' + dev) || [];
+
+	let htb = null;
+	let ets = null;
+	let bands = [];
+
+	for (let q in qdiscs) {
+		if (q.kind == 'htb' && q.root)
+			htb = {
+				handle: q.handle,
+				offloaded: q.offloaded ?? false,
+				packets: q.packets,
+				bytes: q.bytes,
+				drops: q.drops
+			};
+		if (q.kind == 'ets')
+			ets = {
+				handle: q.handle,
+				parent: q.parent,
+				offloaded: q.offloaded ?? false,
+				bands: q.options?.bands,
+				strict: q.options?.strict,
+				quanta: q.options?.quanta,
+				priomap: q.options?.priomap,
+				packets: q.packets,
+				bytes: q.bytes,
+				drops: q.drops
+			};
+	}
+
+	let htb_rate = null;
+	for (let c in classes) {
+		/* tc -j reports "class" for class objects (not "kind"), and keeps
+		 * the shaping rate plus the counters on the object itself.
+		 */
+		let kind = c.class ?? c.kind;
+		if (kind == 'htb') {
+			if (c.rate)
+				htb_rate = c.rate;
+			if (htb != null && c.stats) {
+				htb.packets = c.stats.packets ?? 0;
+				htb.drops = c.stats.drops ?? 0;
+			}
+		}
+		if (kind == 'ets') {
+			push(bands, {
+				classid: c.handle,
+				packets: c.stats?.packets ?? 0,
+				bytes: c.stats?.bytes ?? 0,
+				drops: c.stats?.drops ?? 0,
+				qlen: c.stats?.qlen ?? 0
+			});
+		}
+	}
+
+	return {
+		present: true,
+		carrier: carrier,
+		speed: match(speed, /^[0-9]+$/) ? int(speed) : null,
+		htb: htb,
+		htb_rate: htb_rate,
+		ets: ets,
+		bands: bands
+	};
+}
+
+function read_nft_stats() {
+	let data = popen_json('nft -j list table inet airoha_hwqos');
+	if (!data || !data.nftables)
+		return [];
+	let rules = [];
+	for (let item in data.nftables) {
+		let r = item.rule;
+		if (!r)
+			continue;
+		let pkts = 0;
+		let bytes = 0;
+		for (let ex in (r.expr || [])) {
+			if (ex.counter) {
+				pkts = ex.counter.packets ?? 0;
+				bytes = ex.counter.bytes ?? 0;
+			}
+		}
+		push(rules, {
+			comment: r.comment || '',
+			packets: pkts,
+			bytes: bytes
+		});
+	}
+	return rules;
+}
+
+function read_ppe_usage() {
+	let txt = trim(fs.readfile(PPE_USAGE) || '');
+	if (txt == '')
+		return null;
+	let out = { raw: txt };
+	let m = match(txt, /used=([0-9]+)\s+bound=([0-9]+)\s+total=([0-9]+)/);
+	if (m) {
+		out.used = int(m[1]);
+		out.bound = int(m[2]);
+		out.total = int(m[3]);
+		out.summary = sprintf('%d/%d (used %d)', out.bound, out.total, out.used);
+	} else {
+		out.summary = txt;
+	}
+	return out;
+}
+
+function status() {
+	let state = read_json(STATE);
+	let ports = {};
+	for (let dev in MANAGED_DEVS)
+		ports[dev] = read_port_qdiscs(dev);
+
+	return {
+		state: state,
+		dscp_qid_supported: !!fs.access(DSCP_QID),
+		pon: read_pon_stats(),
+		ppe: read_ppe_usage(),
+		ports: ports,
+		nft_rules: read_nft_stats()
+	};
+}
+
+if (ARGV[0] == 'list') {
+	printf('%J\n', { status: {} });
+	exit(0);
+}
+
+if (ARGV[0] == 'call') {
+	let method = ARGV[1];
+	fs.stdin.read('all');
+	if (method == 'status') {
+		printf('%J\n', status());
+		exit(0);
+	}
+}
+
+exit(1);

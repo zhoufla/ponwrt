@@ -1,0 +1,14 @@
+{
+	"luci-app-airoha-hwqos": {
+		"description": "Grant access to Airoha Hardware QoS",
+		"read": {
+			"ubus": {
+				"luci.airoha-hwqos": [ "status" ]
+			},
+			"uci": [ "airoha-hwqos" ]
+		},
+		"write": {
+			"uci": [ "airoha-hwqos" ]
+		}
+	}
+}

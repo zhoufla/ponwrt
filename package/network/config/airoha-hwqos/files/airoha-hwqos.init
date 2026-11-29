@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+
+START=25
+USE_PROCD=1
+
+LOCK=/var/run/airoha-hwqos.lock
+
+start_service() {
+	flock -x "$LOCK" -c '/usr/libexec/airoha-hwqos.uc start' || true
+
+	# The active PON T-CONT is only visible once traffic flows, which is not
+	# the case at boot. Re-detect a bit later and re-apply if it moved.
+	( sleep 30; flock -x "$LOCK" -c '/usr/libexec/airoha-hwqos.uc rescan' ) >/dev/null 2>&1 &
+}
+
+reload_service() {
+	flock -x "$LOCK" -c '/usr/libexec/airoha-hwqos.uc start' || true
+}
+
+stop_service() {
+	flock -x "$LOCK" -c '/usr/libexec/airoha-hwqos.uc stop' || true
+}
+
+service_triggers() {
+	procd_add_reload_trigger "airoha-hwqos"
+}

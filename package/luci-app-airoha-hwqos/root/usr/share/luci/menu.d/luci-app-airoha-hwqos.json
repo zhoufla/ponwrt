@@ -1,0 +1,14 @@
+{
+	"admin/network/airoha-hwqos": {
+		"title": "Hardware QoS",
+		"order": 55,
+		"action": {
+			"type": "view",
+			"path": "network/airoha-hwqos"
+		},
+		"depends": {
+			"acl": [ "luci-app-airoha-hwqos" ],
+			"uci": { "airoha-hwqos": true }
+		}
+	}
+}

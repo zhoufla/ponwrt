@@ -1,0 +1,15 @@
+#!/bin/sh
+case "$ACTION" in
+	ifup|ifupdate) ;;
+	*) exit 0 ;;
+esac
+
+[ "$INTERFACE" = "wan" ] || [ "$INTERFACE" = "lan" ] || exit 0
+/etc/init.d/airoha-hwqos enabled || exit 0
+
+# Same lock as the init script: ifup storms used to race with a reload and
+# interleave tc del/add on the same device.
+flock -x /var/run/airoha-hwqos.lock -c '/usr/libexec/airoha-hwqos.uc start' || true
+
+# WAN re-dial changes the PON T-CONT; re-detect once traffic settles.
+( sleep 20; flock -x /var/run/airoha-hwqos.lock -c '/usr/libexec/airoha-hwqos.uc rescan' ) >/dev/null 2>&1 &

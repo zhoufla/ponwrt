@@ -1,0 +1,188 @@
+From: PonWrt <ponwrt@local>
+Subject: [PATCH] net: airoha: ppe: make DSCP-to-QID hardware queue map configurable
+
+Replace rt_tos2priority() (which ignores standard DSCP precedence bits like
+CS4/CS5) with an explicit 64-entry DSCP-to-QID lookup table initialized to
+RFC 4594 defaults and exposed at /sys/kernel/debug/ppe/dscp_qid.
+
+---
+diff -Naurp a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+--- a/drivers/net/ethernet/airoha/airoha_eth.h	2026-11-29 01:04:50.418487931 +0800
++++ b/drivers/net/ethernet/airoha/airoha_eth.h	2026-11-29 10:53:45.960607887 +0800
+@@ -782,6 +782,8 @@ struct airoha_ppe {
+ 
+ 	struct dentry *debugfs_dir;
+ 
++	u8 dscp_qid[64];
++
+ 	u32 diag_en;
+ 	u32 reg_off;
+ 	u32 trace_saddr;
+@@ -941,6 +943,8 @@ int airoha_ppe_diag_foe_read(struct airo
+ int airoha_ppe_diag_foe_write(struct airoha_ppe *ppe, u32 hash, u32 word,
+ 			      u32 mask, u32 val);
+ 
++void airoha_ppe_reset_dscp_qid(struct airoha_ppe *ppe);
++
+ #ifdef CONFIG_DEBUG_FS
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
+ #else
+diff -Naurp a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c	2026-11-29 01:04:50.420094684 +0800
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c	2026-11-29 10:53:45.960929194 +0800
+@@ -14,6 +14,7 @@
+ #include <linux/percpu.h>
+ #include <linux/platform_device.h>
+ #include <linux/rhashtable.h>
++#include <net/dsfield.h>
+ #include <net/ipv6.h>
+ #include <net/pkt_cls.h>
+ #include <net/route.h>
+@@ -534,7 +535,8 @@ static int airoha_ppe_foe_entry_prepare(
+ 				channel = dsa_port >= 0 ? dsa_port : port->id;
+ 				channel %= AIROHA_NUM_QOS_CHANNELS;
+ 			}
+-			priority = rt_tos2priority(dsfield);
++			priority = READ_ONCE(eth->ppe->dscp_qid[FIELD_GET(INET_DSCP_MASK,
++								  dsfield)]);
+ 			priority = priority % AIROHA_NUM_QOS_QUEUES;
+ 			qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, channel) |
+ 				 FIELD_PREP(AIROHA_FOE_QID, priority);
+@@ -2370,6 +2372,42 @@ void airoha_ppe_put_dev(struct airoha_pp
+ }
+ EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
+ 
++void airoha_ppe_reset_dscp_qid(struct airoha_ppe *ppe)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(ppe->dscp_qid); i++)
++		WRITE_ONCE(ppe->dscp_qid[i], 1);
++
++	/* Scavenger / bulk background */
++	WRITE_ONCE(ppe->dscp_qid[1], 0);  /* LE */
++	WRITE_ONCE(ppe->dscp_qid[8], 0);  /* CS1 */
++	/* Assured forwarding / medium classes */
++	WRITE_ONCE(ppe->dscp_qid[10], 2); /* AF11 */
++	WRITE_ONCE(ppe->dscp_qid[12], 2); /* AF12 */
++	WRITE_ONCE(ppe->dscp_qid[14], 2); /* AF13 */
++	WRITE_ONCE(ppe->dscp_qid[16], 2); /* CS2 */
++	WRITE_ONCE(ppe->dscp_qid[18], 3); /* AF21 */
++	WRITE_ONCE(ppe->dscp_qid[20], 3); /* AF22 */
++	WRITE_ONCE(ppe->dscp_qid[22], 3); /* AF23 */
++	WRITE_ONCE(ppe->dscp_qid[24], 4); /* CS3 */
++	WRITE_ONCE(ppe->dscp_qid[26], 4); /* AF31 */
++	WRITE_ONCE(ppe->dscp_qid[28], 4); /* AF32 */
++	WRITE_ONCE(ppe->dscp_qid[30], 4); /* AF33 */
++	/* Interactive video / gaming */
++	WRITE_ONCE(ppe->dscp_qid[32], 5); /* CS4 */
++	WRITE_ONCE(ppe->dscp_qid[34], 5); /* AF41 */
++	WRITE_ONCE(ppe->dscp_qid[36], 5); /* AF42 */
++	WRITE_ONCE(ppe->dscp_qid[38], 5); /* AF43 */
++	/* Signaling / DNS */
++	WRITE_ONCE(ppe->dscp_qid[40], 6); /* CS5 */
++	/* Voice / critical control */
++	WRITE_ONCE(ppe->dscp_qid[44], 7); /* VA */
++	WRITE_ONCE(ppe->dscp_qid[46], 7); /* EF */
++	WRITE_ONCE(ppe->dscp_qid[48], 7); /* CS6 */
++	WRITE_ONCE(ppe->dscp_qid[56], 7); /* CS7 */
++}
++
+ int airoha_ppe_init(struct airoha_eth *eth)
+ {
+ 	int foe_size, err, ppe_num_stats_entries;
+@@ -2433,6 +2471,8 @@ int airoha_ppe_init(struct airoha_eth *e
+ 	if (err)
+ 		goto error_flow_table_destroy;
+ 
++	airoha_ppe_reset_dscp_qid(ppe);
++
+ 	err = airoha_ppe_debugfs_init(ppe);
+ 	if (err)
+ 		goto error_l2_flow_table_destroy;
+diff -Naurp a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c	2026-11-29 01:04:50.417196189 +0800
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c	2026-11-29 10:53:45.961372366 +0800
+@@ -719,6 +719,73 @@ AIROHA_PPE_DEBUGFS_RW(airoha_ppe_debugfs
+ 		      airoha_ppe_debugfs_npu_fw_write);
+ 
+ 
++static int airoha_ppe_debugfs_dscp_qid_show(struct seq_file *m, void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(ppe->dscp_qid); i++)
++		seq_printf(m, "%d:%u\n", i, READ_ONCE(ppe->dscp_qid[i]));
++
++	return 0;
++}
++
++static int airoha_ppe_debugfs_dscp_qid_open(struct inode *inode,
++					    struct file *file)
++{
++	return single_open(file, airoha_ppe_debugfs_dscp_qid_show,
++			   inode->i_private);
++}
++
++static ssize_t airoha_ppe_debugfs_dscp_qid_write(struct file *file,
++						 const char __user *user_buf,
++						 size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct airoha_ppe *ppe = m->private;
++	char *buf, *p, *tok;
++
++	if (count == 0 || count > 1024)
++		return -EINVAL;
++
++	buf = memdup_user_nul(user_buf, count);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++
++	p = strim(buf);
++	if (!strcmp(p, "reset")) {
++		airoha_ppe_reset_dscp_qid(ppe);
++		kfree(buf);
++		return count;
++	}
++
++	while ((tok = strsep(&p, " \t\n,")) != NULL) {
++		unsigned int dscp, qid;
++
++		if (!*tok)
++			continue;
++		if (sscanf(tok, "%u:%u", &dscp, &qid) != 2 ||
++		    dscp >= ARRAY_SIZE(ppe->dscp_qid) ||
++		    qid >= AIROHA_NUM_QOS_QUEUES) {
++			kfree(buf);
++			return -EINVAL;
++		}
++		WRITE_ONCE(ppe->dscp_qid[dscp], qid);
++	}
++
++	kfree(buf);
++	return count;
++}
++
++static const struct file_operations airoha_ppe_debugfs_dscp_qid_fops = {
++	.owner = THIS_MODULE,
++	.open = airoha_ppe_debugfs_dscp_qid_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++	.write = airoha_ppe_debugfs_dscp_qid_write,
++};
++
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
+ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
+@@ -726,6 +793,8 @@ int airoha_ppe_debugfs_init(struct airoh
+ 			    &airoha_ppe_debugfs_config_fops);
+ 	debugfs_create_file("bind_rate", 0644, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_bind_rate_fops);
++	debugfs_create_file("dscp_qid", 0644, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_dscp_qid_fops);
+ 	debugfs_create_file("usage", 0644, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_usage_fops);
+ 	debugfs_create_file("entries", 0444, ppe->debugfs_dir, ppe,
