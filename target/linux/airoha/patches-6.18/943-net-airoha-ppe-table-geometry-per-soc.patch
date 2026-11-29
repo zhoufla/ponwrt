@@ -1,0 +1,174 @@
+Subject: [PATCH] net: airoha: describe PPE table geometry and bind age in SoC data
+
+The DRAM FOE table geometry was inferred from num_ppe == 1, so any future
+single-PPE SoC would silently inherit a 64K table and overrun its buffer.
+Measurements on AN7583 also contradicted the "one flat index space" comment:
+the SRAM range (hash0) stops at exactly 8191 entries while the DRAM range
+(hash1) keeps filling up inside the very same 16-bit index space, which means
+the two tables overlap by design and the DRAM table is a hardware lookup
+path, not a software shadow of the SRAM table.
+
+Move dram_idx_base, dram_num_entries and the bind aging value into
+airoha_eth_soc_data, clamp the DRAM end index to the 16-bit hardware index
+space, and replace the misleading layout comment with the measured one.
+
+Bind aging stays at the stock 15s on EN7581.  On AN7583 it goes to 30s:
+against heavy short UDP flow churn (PCDN, ~30K entries, SRAM pinned at 8K)
+30s measured 16% fewer CPU handups per forwarded packet and a bind ratio of
+84% versus 78% for 15s, because flows get more time to complete the
+UNBIND -> BIND promotion before they are evicted.  60s was left alone: the
+gain was already flattening while DRAM occupancy kept growing.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -68,13 +68,24 @@
+ #define PPE_SRAM_NUM_ENTRIES		(8 * 1024)
+ #define PPE_STATS_NUM_ENTRIES		(4 * 1024)
+ #define PPE_DRAM_NUM_ENTRIES		(16 * 1024)
+-/* The PPE addresses its tables through one flat index space: the SRAM of
+- * every PPE first, then the DRAM table. EN7581 has two PPEs (16K entries of
+- * SRAM) so the DRAM table starts at index 0x4000, which leaves an unused 8K
+- * hole on the single-PPE AN7583.
++#define PPE_AN7583_DRAM_NUM_ENTRIES	(64 * 1024)
++
++/* The PPE selects a table entry with a 16-bit index.  The SRAM table is the
++ * hash0 table and only ever returns 13 bits (8K entries per PPE); the DRAM
++ * table is the hash1 overflow table and spans the whole index space.
++ *
++ * Both tables share the same index range by design: every flow starts in the
++ * SRAM table and colliding flows spill into the DRAM table under the same
++ * index.  Measured on AN7583 the SRAM range stops at exactly 8191 entries
++ * while the DRAM range keeps filling up, i.e. the DRAM table is a hardware
++ * lookup path and not a software shadow of the SRAM table.
++ *
++ * EN7581 runs two PPEs, so its DRAM table starts past 2 x 8K SRAM entries at
++ * 0x4000; the single-PPE AN7583 starts it right after its 8K at 0x2000.
+  */
+ #define PPE_DRAM_IDX_BASE		0x4000
+-#define PPE_AN7583_DRAM_NUM_ENTRIES	(64 * 1024)
++#define PPE_AN7583_DRAM_IDX_BASE	0x2000
++#define PPE_MAX_NUM_ENTRIES		(64 * 1024)
+ #define PPE_ENTRY_SIZE			80
+ #define PPE_RAM_NUM_ENTRIES_SHIFT(_n)	(__ffs((_n) >> 10))
+ 
+@@ -799,6 +810,10 @@
+ 	const char * const *xsi_rsts_names;
+ 	int num_xsi_rsts;
+ 	int num_ppe;
++	/* PPE table geometry and bind aging, per SoC. */
++	u32 dram_idx_base;
++	u32 dram_num_entries;
++	u32 bind_age;
+ 	struct {
+ 		int (*get_sport)(struct airoha_gdm_port *port, int nbq);
+ 		u32 (*get_vip_port)(struct airoha_gdm_port *port, int nbq);
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -5091,6 +5091,9 @@
+ 	.xsi_rsts_names = en7581_xsi_rsts_names,
+ 	.num_xsi_rsts = ARRAY_SIZE(en7581_xsi_rsts_names),
+ 	.num_ppe = 2,
++	.dram_idx_base = PPE_DRAM_IDX_BASE,
++	.dram_num_entries = PPE_DRAM_NUM_ENTRIES,
++	.bind_age = 15,
+ 	.ops = {
+ 		.get_sport = airoha_en7581_get_sport,
+ 		.get_vip_port = airoha_en7581_get_vip_port,
+@@ -5103,6 +5106,12 @@
+ 	.xsi_rsts_names = an7583_xsi_rsts_names,
+ 	.num_xsi_rsts = ARRAY_SIZE(an7583_xsi_rsts_names),
+ 	.num_ppe = 1,
++	.dram_idx_base = PPE_AN7583_DRAM_IDX_BASE,
++	.dram_num_entries = PPE_AN7583_DRAM_NUM_ENTRIES,
++	/* 30s measured 16% fewer CPU handups and +6pt bind ratio vs 15s
++	 * under heavy short-flow churn.
++	 */
++	.bind_age = 30,
+ 	.ops = {
+ 		.get_sport = airoha_an7583_get_sport,
+ 		.get_vip_port = airoha_an7583_get_vip_port,
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -73,28 +73,28 @@
+ 	return PPE_SRAM_NUM_ENTRIES * eth->soc->num_ppe;
+ }
+ 
+-static u32 airoha_ppe_get_dram_num_entries(struct airoha_ppe *ppe)
++static u32 airoha_ppe_get_dram_end_idx(struct airoha_ppe *ppe)
+ {
+-	return ppe->eth->soc->num_ppe == 1 ? PPE_AN7583_DRAM_NUM_ENTRIES
+-					   : PPE_DRAM_NUM_ENTRIES;
++	const struct airoha_eth_soc_data *soc = ppe->eth->soc;
++	u32 dram_end = soc->dram_idx_base + soc->dram_num_entries;
++
++	/* The DRAM table is the hash1 overflow of the SRAM hash0 table and
++	 * shares its index range, so it can never reach past the 16-bit index
++	 * space.
++	 */
++	return min(dram_end, (u32)PPE_MAX_NUM_ENTRIES);
+ }
+ 
+ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe)
+ {
+ 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
+ 
+-	/* Single-PPE AN7583 uses 64K DRAM table mode matching stock FOE_NUM=56,
+-	 * covering the entire 16-bit FOE index space (0x0000-0xffff).
+-	 */
+-	if (ppe->eth->soc->num_ppe == 1)
+-		return PPE_AN7583_DRAM_NUM_ENTRIES;
+-
+ 	/* Size the table for the hardware index space, not for the number of
+ 	 * usable entries: the PPE indexes the DRAM table relative to
+ 	 * REG_PPE_TB_BASE, so an undersized table makes it write entries past
+ 	 * the end of the buffer.
+ 	 */
+-	return max(sram_num_entries, PPE_DRAM_IDX_BASE + PPE_DRAM_NUM_ENTRIES);
++	return max(sram_num_entries, airoha_ppe_get_dram_end_idx(ppe));
+ }
+ 
+ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index)
+@@ -167,7 +167,7 @@
+ 
+ 	sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
+ 	sram_tb_size = sram_num_entries * sizeof(struct airoha_foe_entry);
+-	dram_num_entries = PPE_RAM_NUM_ENTRIES_SHIFT(airoha_ppe_get_dram_num_entries(ppe));
++	dram_num_entries = PPE_RAM_NUM_ENTRIES_SHIFT(eth->soc->dram_num_entries);
+ 
+ 	sram_num_stats_entries = airoha_ppe_get_num_stats_entries(ppe);
+ 	if (sram_num_stats_entries > 0)
+@@ -182,8 +182,10 @@
+ 		airoha_fe_rmw(eth, REG_PPE_BND_AGE0(i),
+ 			      PPE_BIND_AGE0_DELTA_NON_L4 |
+ 			      PPE_BIND_AGE0_DELTA_UDP,
+-			      FIELD_PREP(PPE_BIND_AGE0_DELTA_NON_L4, 15) |
+-			      FIELD_PREP(PPE_BIND_AGE0_DELTA_UDP, 15));
++			      FIELD_PREP(PPE_BIND_AGE0_DELTA_NON_L4,
++					 eth->soc->bind_age) |
++			      FIELD_PREP(PPE_BIND_AGE0_DELTA_UDP,
++					 eth->soc->bind_age));
+ 		airoha_fe_rmw(eth, REG_PPE_BND_AGE1(i),
+ 			      PPE_BIND_AGE1_DELTA_TCP_FIN |
+ 			      PPE_BIND_AGE1_DELTA_TCP,
+@@ -907,17 +909,10 @@
+ 	struct airoha_foe_entry *foe = ppe->foe;
+ 	u32 used = 0, bound = 0, i;
+ 
+-	u32 dram_start, dram_end;
++	u32 dram_start = ppe->eth->soc->dram_idx_base;
++	u32 dram_end = airoha_ppe_get_dram_end_idx(ppe);
+ 
+-	if (ppe->eth->soc->num_ppe == 1) {
+-		dram_start = sram_num_entries;
+-		dram_end = PPE_AN7583_DRAM_NUM_ENTRIES;
+-		usage->total = PPE_AN7583_DRAM_NUM_ENTRIES;
+-	} else {
+-		dram_start = PPE_DRAM_IDX_BASE;
+-		dram_end = PPE_DRAM_IDX_BASE + PPE_DRAM_NUM_ENTRIES;
+-		usage->total = sram_num_entries + PPE_DRAM_NUM_ENTRIES;
+-	}
++	usage->total = max(sram_num_entries, dram_end);
+ 
+ 	for (i = 0; i < sram_num_entries; i++) {
+ 		u32 ib1 = READ_ONCE(foe[i].ib1);
