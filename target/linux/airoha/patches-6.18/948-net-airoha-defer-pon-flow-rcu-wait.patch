@@ -1,0 +1,76 @@
+From: pbs05 <27010143+pbs05@users.noreply.github.com>
+Subject: [PATCH] net: airoha: defer RCU waits for retained PON paths
+
+Retire old PON flow tables with kfree_rcu when every old GEM/T-CONT path
+remains usable, avoiding synchronous RCU stalls under the PLOAM command lock.
+Keep an expedited grace period when a hardware path or legacy fallback is
+withdrawn.
+
+Backported from pbs05/ponwrt#48.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4389,26 +4389,59 @@
+ }
+ EXPORT_SYMBOL_GPL(airoha_eth_pon_xmit_control);
+ 
++static bool airoha_pon_paths_retained(
++	const struct airoha_pon_flow_table *old,
++	const struct airoha_pon_flow_table *next)
++{
++	const u32 path_mask = AIROHA_PON_QDMA_VALID | AIROHA_PON_QDMA_EPON |
++		AIROHA_PON_QDMA_TCONT_MASK | AIROHA_PON_QDMA_GEM_MASK;
++	unsigned int i, j;
++
++	if (!old)
++		return true;
++	if (!next)
++		return false;
++
++	for (i = 0; i < old->count; i++) {
++		for (j = 0; j < next->count; j++)
++			if ((old->entries[i].tag & path_mask) ==
++			    (next->entries[j].tag & path_mask))
++				break;
++		if (j == next->count)
++			return false;
++	}
++
++	return true;
++}
++
+ static void
+ airoha_eth_pon_commit_config(struct airoha_gdm_dev *dev,
+ 			     struct airoha_pon_flow_table *table, u32 qdma_tag)
+ {
+ 	struct airoha_pon_flow_table *old;
++	u32 old_tag;
+ 
+ 	/* PPE resolves mappings and builds FOEs under flow_offload_mutex.
+ 	 * Mapping replacement and FOE removal share one critical section.
+ 	 * Concurrent FLOW_CLS_REPLACE observes the current bearer metadata.
+-	 * synchronize_net() later drains software readers of the old table.
++	 * Drain software readers before the caller retires hardware paths.
+ 	 */
+ 	mutex_lock(&flow_offload_mutex);
++	old_tag = READ_ONCE(dev->pon_qdma_tag);
+ 	old = rcu_replace_pointer(dev->pon_flow_table, table,
+ 				  lockdep_is_held(&flow_offload_mutex));
+ 	WRITE_ONCE(dev->pon_qdma_tag, qdma_tag);
+ 	airoha_ppe_remove_egress_flows(dev);
+ 	mutex_unlock(&flow_offload_mutex);
+ 
+-	synchronize_net();
+-	kfree(old);
++	/* Classification-only updates must not stall OMCI/PLOAM. */
++	if (!old_tag && airoha_pon_paths_retained(old, table)) {
++		if (old)
++			kfree_rcu(old, rcu);
++	} else {
++		synchronize_rcu_expedited();
++		kfree(old);
++	}
+ }
+ 
+ int airoha_eth_pon_replace_flows(
